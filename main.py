@@ -1,597 +1,173 @@
 #!/usr/bin/env python3
-"""One Image: a tiny, earnest kitchen robot proudly holding a hilariously
-lopsided sourdough loaf.
+"""A friendly little robot proudly presenting its first loaf of bread.
 
-Pure-stdlib procedural illustration (no PIL / fonts / assets), so it runs in
-any Python 3.13 sandbox. Draws at 2x supersampling, box-downsamples to
-1024x1024 and writes a PNG to $MAKEFUN_OUTPUT_DIR/entry.png, else
-/output/entry.png when that directory exists, else ./output/entry.png.
-
-Scene, back to front:
-  tiled kitchen wall + arched alcove with a sun halo, bunting, a hanging
-  ladle; a wooden counter with a flour sack and an herb pot; three cookbooks
-  the tiny robot stands on; the robot itself (oversized floppy chef hat,
-  apron with a rolling pin and a flour handprint, one fist on its hip, the
-  other arm raised like a waiter); and the payoff -- a tray held high with a
-  mountainous lopsided loaf: crackled crust fissures, sesame seeds, a glossy
-  butter sheen, scoring slashes, flour dusting, a victory flag planted in
-  the peak, layered translucent steam wisps with aroma sparkles, and a
-  hand-lettered "TA-DA!" speech bubble.
+Pure standard library. Draws the scene with hand-written raster
+primitives on a 2x supersampled canvas, downsamples, and encodes a
+1024x1024 PNG by hand (zlib + struct). Fully deterministic.
 """
+
 import math
 import os
-import random
 import struct
 import zlib
 
-SS = 2                 # supersampling factor
-W = H = 1024
-CW, CH = W * SS, H * SS
-rng = random.Random(20261218)   # fixed seed: byte-identical output every run
+SIZE = 1024          # final image edge
+SS = 2               # supersampling factor
+W = SIZE * SS        # canvas width
+H = SIZE * SS        # canvas height
 
+# ---------------------------------------------------------------- canvas
 
-def C(hexs):
-    """'#rrggbb' -> (r, g, b) tuple."""
-    return (int(hexs[1:3], 16), int(hexs[3:5], 16), int(hexs[5:7], 16))
-
-
-# ---- palette -------------------------------------------------------------
-INK      = C("#4a2b1e")   # warm storybook outline
-CREAM    = C("#fff4de")
-WALL_TOP = C("#f8e7c8")
-WALL_BOT = C("#efc493")
-ARCH     = C("#fdf3dc")
-SUN      = C("#f7b955")
-TILE     = C("#e8c491")
-WOOD_TOP = C("#cf8a4e")
-WOOD     = C("#a86434")
-WOOD_D   = C("#8a4f27")
-TEAL     = C("#2fa8a0")
-TEAL_D   = C("#1f7a74")
-TEAL_L   = C("#63c6bc")
-FACE     = C("#fff6e3")
-CHEEK    = C("#f6a08c")
-RED      = C("#d94f3d")
-RED_D    = C("#b23a2b")
-APRON    = C("#fffaf0")
-APRON_SH = C("#ead9bd")
-HAT      = C("#fffdf6")
-HAT_SH   = C("#e6d7ba")
-CRUST    = C("#c97a2e")
-CRUST_D  = C("#9c5518")
-CRUMB    = C("#f3d9a4")
-BREAD_L  = C("#e8a94e")
-TRAY     = C("#8fa6b3")
-TRAY_D   = C("#5f7684")
-FLOUR    = C("#ffffff")
-BOOT     = C("#c85a35")
-BOOK1    = C("#b23a2b")
-BOOK2    = C("#2e6f8e")
-BOOK3    = C("#e0a83c")
-GREEN    = C("#5d9c59")
-GREEN_D  = C("#3f7a3c")
-GLOW     = C("#ffc94d")
-
-
-# ---- tiny software rasteriser (1024-space coords, SS supersampling) ------
 class Canvas:
-    def __init__(self):
-        self.px = bytearray(CW * CH * 3)
+    def __init__(self, w, h):
+        self.w = w
+        self.h = h
+        self.px = bytearray(w * h * 3)
 
-    def _span(self, y, x0, x1, col, alpha=1.0):
-        """Fill one horizontal run, optionally alpha-blended."""
-        if y < 0 or y >= CH:
+    def _blend_row(self, y, x0, x1, color, alpha):
+        """Blend color into row y between x0..x1 (canvas pixels)."""
+        if y < 0 or y >= self.h:
             return
-        x0 = max(0, x0); x1 = min(CW - 1, x1)
+        x0 = max(0, x0)
+        x1 = min(self.w - 1, x1)
         if x1 < x0:
             return
-        i = (y * CW + x0) * 3
+        base = (y * self.w + x0) * 3
         n = x1 - x0 + 1
-        if alpha >= 1.0:
-            self.px[i:i + n * 3] = bytes(col) * n
-        else:
-            px = self.px
-            r, g, b = col
-            ia = 1.0 - alpha
-            for k in range(i, i + n * 3, 3):
-                px[k]     = int(r * alpha + px[k] * ia)
-                px[k + 1] = int(g * alpha + px[k + 1] * ia)
-                px[k + 2] = int(b * alpha + px[k + 2] * ia)
+        if alpha >= 0.999:
+            self.px[base:base + n * 3] = bytes(color) * n
+            return
+        inv = 1.0 - alpha
+        r, g, b = color
+        px = self.px
+        for i in range(base, base + n * 3, 3):
+            px[i] = int(px[i] * inv + r * alpha)
+            px[i + 1] = int(px[i + 1] * inv + g * alpha)
+            px[i + 2] = int(px[i + 2] * inv + b * alpha)
 
-    def vgrad(self, top, bot):
-        for y in range(CH):
-            t = y / (CH - 1)
-            col = tuple(int(top[i] + (bot[i] - top[i]) * t) for i in range(3))
-            self._span(y, 0, CW - 1, col)
+    # -- primitives; coordinates are in final-image (1024) space ---------
 
-    def ellipse(self, cx, cy, rx, ry, col, alpha=1.0):
-        cx, cy, rx, ry = cx * SS, cy * SS, rx * SS, ry * SS
-        y0, y1 = int(cy - ry), int(cy + ry)
-        for y in range(y0, y1 + 1):
-            t = (y - cy) / ry
-            if abs(t) > 1:
-                continue
-            dx = rx * math.sqrt(1 - t * t)
-            self._span(y, int(cx - dx), int(cx + dx), col, alpha)
+    def rect(self, x0, y0, x1, y1, color, alpha=1.0):
+        xa, xb = int(x0 * SS), int(x1 * SS)
+        for y in range(int(y0 * SS), int(y1 * SS) + 1):
+            self._blend_row(y, xa, xb, color, alpha)
 
-    def circle(self, cx, cy, r, col, alpha=1.0):
-        self.ellipse(cx, cy, r, r, col, alpha)
-
-    def poly(self, pts, col, alpha=1.0):
-        """Even-odd scanline polygon fill."""
-        p = [(x * SS, y * SS) for x, y in pts]
-        ys = [q[1] for q in p]
-        y0, y1 = int(min(ys)), int(max(ys))
-        n = len(p)
-        for y in range(y0, y1 + 1):
-            xs = []
-            for i in range(n):
-                x1, yy1 = p[i]; x2, yy2 = p[(i + 1) % n]
-                if (yy1 <= y < yy2) or (yy2 <= y < yy1):
-                    xs.append(x1 + (y - yy1) / (yy2 - yy1) * (x2 - x1))
-            xs.sort()
-            for i in range(0, len(xs) - 1, 2):
-                self._span(y, int(xs[i]), int(xs[i + 1]), col, alpha)
-
-    def rrect(self, x0, y0, x1, y1, r, col, alpha=1.0):
-        self.poly([(x0 + r, y0), (x1 - r, y0), (x1, y0 + r), (x1, y1 - r),
-                   (x1 - r, y1), (x0 + r, y1), (x0, y1 - r), (x0, y0 + r)], col, alpha)
-        for cx, cy in ((x0 + r, y0 + r), (x1 - r, y0 + r),
-                       (x0 + r, y1 - r), (x1 - r, y1 - r)):
-            self.circle(cx, cy, r, col, alpha)
-
-    def capsule(self, a, b, w, col, alpha=1.0):
-        """Thick round-capped segment a->b, width w (1024-space)."""
-        ax, ay = a[0] * SS, a[1] * SS
-        bx, by = b[0] * SS, b[1] * SS
-        r = w * SS / 2
-        length = math.hypot(bx - ax, by - ay)
-        steps = max(2, int(length / max(1.0, r * 0.9)))
+    def vgradient(self, x0, y0, x1, y1, top, bottom):
+        steps = max(1, int((y1 - y0) * SS))
         for i in range(steps + 1):
             t = i / steps
-            self.ellipse((ax + (bx - ax) * t) / SS, (ay + (by - ay) * t) / SS,
-                         r / SS, r / SS, col, alpha)
+            c = tuple(int(top[k] + (bottom[k] - top[k]) * t) for k in range(3))
+            self._blend_row(int(y0 * SS) + i, int(x0 * SS), int(x1 * SS), c, 1.0)
 
-    def path(self, pts, w, col, alpha=1.0, closed=False):
-        seq = list(pts) + ([pts[0]] if closed else [])
-        for a, b in zip(seq, seq[1:]):
-            self.capsule(a, b, w, col, alpha)
+    def ellipse(self, cx, cy, rx, ry, color, alpha=1.0):
+        y_lo, y_hi = int((cy - ry) * SS), int((cy + ry) * SS)
+        for y in range(y_lo, y_hi + 1):
+            dy = (y / SS - cy) / ry
+            if abs(dy) > 1:
+                continue
+            half = rx * math.sqrt(1 - dy * dy)
+            self._blend_row(y, int((cx - half) * SS), int((cx + half) * SS),
+                            color, alpha)
 
-    def outlined_ellipse(self, cx, cy, rx, ry, col, ow=5, alpha=1.0):
-        self.ellipse(cx, cy, rx + ow / 2, ry + ow / 2, INK, alpha)
-        self.ellipse(cx, cy, rx - ow / 2, ry - ow / 2, col, alpha)
+    def circle(self, cx, cy, r, color, alpha=1.0):
+        self.ellipse(cx, cy, r, r, color, alpha)
 
-    def outlined_poly(self, pts, col, ow=5, alpha=1.0):
-        self.poly(pts, col, alpha)
-        self.path(pts, ow, INK, alpha, closed=True)
-
-    def outlined_rrect(self, x0, y0, x1, y1, r, col, ow=5):
-        self.rrect(x0 - ow / 2, y0 - ow / 2, x1 + ow / 2, y1 + ow / 2, r + ow / 2, INK)
-        self.rrect(x0 + ow / 2, y0 + ow / 2, x1 - ow / 2, y1 - ow / 2, max(1, r - ow / 2), col)
-
-
-# ---- curve / shape helpers -----------------------------------------------
-def chaikin(pts, iters=3, closed=True):
-    """Corner-cutting smoothing; turns a few control points into a blob."""
-    for _ in range(iters):
-        out = []
+    def polygon(self, pts, color, alpha=1.0):
+        ys = [p[1] for p in pts]
+        y_lo, y_hi = int(min(ys) * SS), int(max(ys) * SS)
         n = len(pts)
-        rng_i = range(n) if closed else range(n - 1)
-        if not closed:
-            out.append(pts[0])
-        for i in rng_i:
-            a = pts[i]; b = pts[(i + 1) % n]
-            out.append((a[0] * 0.75 + b[0] * 0.25, a[1] * 0.75 + b[1] * 0.25))
-            out.append((a[0] * 0.25 + b[0] * 0.75, a[1] * 0.25 + b[1] * 0.75))
-        if not closed:
-            out.append(pts[-1])
-        pts = out
-    return pts
+        for y in range(y_lo, y_hi + 1):
+            fy = y / SS
+            nodes = []
+            for i in range(n):
+                x1, y1 = pts[i]
+                x2, y2 = pts[(i + 1) % n]
+                if (y1 <= fy < y2) or (y2 <= fy < y1):
+                    nodes.append(x1 + (fy - y1) * (x2 - x1) / (y2 - y1))
+            nodes.sort()
+            for i in range(0, len(nodes) - 1, 2):
+                self._blend_row(y, int(nodes[i] * SS), int(nodes[i + 1] * SS),
+                                color, alpha)
+
+    def rounded_rect(self, x0, y0, x1, y1, r, color, alpha=1.0):
+        self.rect(x0 + r, y0, x1 - r, y1, color, alpha)
+        self.rect(x0, y0 + r, x1, y1 - r, color, alpha)
+        for cx, cy in ((x0 + r, y0 + r), (x1 - r, y0 + r),
+                       (x0 + r, y1 - r), (x1 - r, y1 - r)):
+            self.circle(cx, cy, r, color, alpha)
+
+    def line(self, x0, y0, x1, y1, width, color, alpha=1.0):
+        dist = math.hypot(x1 - x0, y1 - y0)
+        steps = max(1, int(dist * SS))
+        for i in range(steps + 1):
+            t = i / steps
+            self.circle(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t,
+                        width / 2, color, alpha)
+
+    def polyline(self, pts, width, color, alpha=1.0):
+        for i in range(len(pts) - 1):
+            self.line(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1],
+                      width, color, alpha)
+
+    def arc(self, cx, cy, r, a0, a1, width, color, alpha=1.0):
+        steps = max(8, int(abs(a1 - a0) * r * SS / 2))
+        prev = None
+        for i in range(steps + 1):
+            a = a0 + (a1 - a0) * i / steps
+            p = (cx + r * math.cos(a), cy + r * math.sin(a))
+            if prev:
+                self.line(prev[0], prev[1], p[0], p[1], width, color, alpha)
+            prev = p
+
+    def heart(self, cx, cy, s, color, alpha=1.0):
+        """Heart of overall width ~2s centred at (cx, cy)."""
+        pts = []
+        for i in range(41):
+            t = 2 * math.pi * i / 40
+            x = 16 * math.sin(t) ** 3
+            y = (13 * math.cos(t) - 5 * math.cos(2 * t)
+                 - 2 * math.cos(3 * t) - math.cos(4 * t))
+            pts.append((cx + x * s / 16, cy - y * s / 16))
+        self.polygon(pts, color, alpha)
+
+    def star4(self, cx, cy, r, color, alpha=1.0):
+        pts = []
+        for i in range(8):
+            a = math.pi / 2 + i * math.pi / 4
+            rad = r if i % 2 == 0 else r * 0.32
+            pts.append((cx + rad * math.cos(a), cy - rad * math.sin(a)))
+        self.polygon(pts, color, alpha)
+
+    def downsample(self):
+        """Box-average SSxSS blocks -> SIZE x SIZE RGB bytes."""
+        out = bytearray(SIZE * SIZE * 3)
+        px, w = self.px, self.w
+        for y in range(SIZE):
+            row0 = (y * SS) * w * 3
+            row1 = (y * SS + 1) * w * 3
+            obase = y * SIZE * 3
+            for x in range(SIZE):
+                i0 = row0 + x * SS * 3
+                i1 = row1 + x * SS * 3
+                o = obase + x * 3
+                out[o] = (px[i0] + px[i0 + 3] + px[i1] + px[i1 + 3]) >> 2
+                out[o + 1] = (px[i0 + 1] + px[i0 + 4] + px[i1 + 1] + px[i1 + 4]) >> 2
+                out[o + 2] = (px[i0 + 2] + px[i0 + 5] + px[i1 + 2] + px[i1 + 5]) >> 2
+        return bytes(out)
 
 
-def bez(p0, p1, p2, p3, n=28):
-    """Cubic Bezier sampled into n+1 points."""
-    pts = []
-    for i in range(n + 1):
-        t = i / n; u = 1 - t
-        pts.append((u**3 * p0[0] + 3 * u * u * t * p1[0] + 3 * u * t * t * p2[0] + t**3 * p3[0],
-                    u**3 * p0[1] + 3 * u * u * t * p1[1] + 3 * u * t * t * p2[1] + t**3 * p3[1]))
-    return pts
-
-
-def blob(cv, cx, cy, r, col, alpha=1.0, squash=0.75, seed=1):
-    """Irregular soft blob -- flour dustings, spills, smudges."""
-    r_ = random.Random(seed)
-    pts = []
-    for i in range(11):
-        a = i / 11 * 2 * math.pi
-        rr = r * (0.65 + r_.random() * 0.55)
-        pts.append((cx + math.cos(a) * rr, cy + math.sin(a) * rr * squash))
-    cv.poly(chaikin(pts, 3), col, alpha)
-
-
-def heart(cv, cx, cy, s, col, alpha=1.0):
-    pts = []
-    for i in range(41):
-        t = i / 40 * 2 * math.pi
-        x = 16 * math.sin(t) ** 3
-        y = 13 * math.cos(t) - 5 * math.cos(2 * t) - 2 * math.cos(3 * t) - math.cos(4 * t)
-        pts.append((cx + x * s / 16, cy - y * s / 16))
-    cv.poly(pts, col, alpha)
-
-
-def star(cv, cx, cy, r, col, alpha=1.0):
-    """Four-point sparkle."""
-    pts = []
-    for i in range(8):
-        a = i * math.pi / 4 - math.pi / 2
-        rr = r if i % 2 == 0 else r * 0.32
-        pts.append((cx + math.cos(a) * rr, cy + math.sin(a) * rr))
-    cv.poly(pts, col, alpha)
-
-
-# ---- scene ---------------------------------------------------------------
-def draw():
-    cv = Canvas()
-
-    # tiled kitchen wall
-    cv.vgrad(WALL_TOP, WALL_BOT)
-    for x in range(64, 1024, 128):
-        cv.capsule((x, 0), (x, 820), 3, TILE, 0.5)
-    for y in range(64, 820, 128):
-        cv.capsule((0, y), (1024, y), 3, TILE, 0.5)
-
-    # arched alcove + sun halo behind robot and loaf
-    arch = ([(150, 836), (150, 340)] +
-            [(512 + 362 * math.cos(math.pi - i / 24 * math.pi),
-              340 - 272 * math.sin(i / 24 * math.pi)) for i in range(25)] +
-            [(874, 836)])
-    cv.poly(arch, ARCH)
-    cv.path(arch, 7, C("#d9a45f"), closed=True)
-    cv.circle(560, 380, 262, SUN, 0.40)
-    cv.circle(560, 380, 202, SUN, 0.33)
-
-    # bunting in the top corners
-    for (x0, y0, x1, y1, sag) in ((0, 24, 300, 4, 66), (724, 4, 1024, 28, 66)):
-        pts = bez((x0, y0), (x0 + (x1 - x0) * 0.33, y0 + sag),
-                  (x0 + (x1 - x0) * 0.66, y1 + sag), (x1, y1), 30)
-        cv.path(pts, 4, INK, 0.7)
-        cols = [RED, BOOK3, TEAL, C("#e8836b")]
-        for i in range(1, 6):
-            p = pts[int(i / 6 * 30)]
-            cv.poly([(p[0] - 20, p[1]), (p[0] + 20, p[1]), (p[0], p[1] + 42)], cols[i % 4])
-
-    # hanging ladle (left edge, quiet kitchen cue)
-    cv.capsule((78, 330), (78, 452), 9, C("#b98a5a"))
-    cv.ellipse(78, 484, 29, 35, C("#c99a68"))
-    cv.ellipse(78, 480, 19, 25, C("#a87c4e"))
-
-    # ---- counter ---------------------------------------------------------
-    cv.poly([(0, 822), (1024, 822), (1024, 1024), (0, 1024)], WOOD)
-    cv.poly([(0, 822), (1024, 822), (1024, 862), (0, 862)], WOOD_TOP)
-    cv.capsule((0, 822), (1024, 822), 7, INK)
-    cv.capsule((0, 862), (1024, 862), 5, WOOD_D)
-    for x in (196, 540, 880):
-        cv.capsule((x, 866), (x, 1024), 4, WOOD_D, 0.65)
-    for (kx, ky) in ((330, 940), (720, 976), (96, 968)):
-        cv.ellipse(kx, ky, 16, 9, WOOD_D, 0.5)
-        cv.ellipse(kx, ky, 8, 4, WOOD_D, 0.5)
-
-    # flour sack (far left) + spilled pile
-    sack = chaikin([(66, 822), (58, 724), (80, 680), (112, 662), (156, 662),
-                    (188, 680), (206, 724), (202, 822)], 2)
-    cv.outlined_poly(sack, C("#e8d3ac"), 5)
-    cv.ellipse(133, 670, 52, 16, FLOUR)
-    cv.path(bez((84, 670), (120, 654), (152, 654), (184, 670), 16), 5, INK)
-    cv.rrect(94, 728, 172, 788, 8, C("#f7ecd2"))
-    cv.path([(108, 750), (158, 750)], 6, RED_D)
-    cv.path([(108, 768), (144, 768)], 6, RED_D)
-    blob(cv, 248, 816, 46, FLOUR, 0.95, squash=0.3, seed=7)
-
-    # herb pot (right)
-    cv.outlined_poly([(842, 822), (854, 744), (946, 744), (958, 822)], C("#c85a35"), 5)
-    cv.rrect(846, 724, 954, 752, 8, C("#d96f45"))
-    cv.path([(846, 724), (954, 724)], 5, INK)
-    for (lx, ly, ang) in ((874, 682, -0.7), (902, 658, -0.25), (930, 682, 0.5),
-                          (888, 706, -1.0), (920, 708, 0.9)):
-        tip = (lx + math.sin(ang) * 34, ly - 30)
-        cv.capsule((900, 730), (lx, ly), 6, GREEN_D)
-        cv.poly(chaikin([(lx, ly), (lx - 17, ly - 22), tip, (lx + 17, ly - 22)], 2), GREEN)
-
-    # ---- cookbooks the tiny robot stands on ------------------------------
-    RX = 402
-    cv.ellipse(RX, 828, 196, 20, WOOD_D, 0.45)
-    for (x0, y0, x1, y1, col) in ((258, 788, 546, 822, BOOK1),
-                                  (280, 758, 524, 790, BOOK2),
-                                  (304, 730, 500, 760, BOOK3)):
-        cv.outlined_rrect(x0, y0, x1, y1, 7, col, 5)
-        cv.rrect(x0 + 14, y0 + 7, x1 - 14, y1 - 7, 4, CREAM)
-        cv.path([(x0 + 30, (y0 + y1) / 2), (x1 - 30, (y0 + y1) / 2)], 5, col)
-
-    # =====================================================================
-    # ROBOT (left of centre; right arm holds the tray high like a waiter)
-    # =====================================================================
-    # legs + boots, one foot planted higher in a hero stance
-    cv.capsule((RX - 48, 688), (RX - 62, 722), 32, TEAL_D)
-    cv.capsule((RX + 48, 688), (RX + 74, 714), 32, TEAL_D)
-    for (bx, by) in ((RX - 74, 722), (RX + 88, 714)):
-        boot = chaikin([(bx - 32, by - 16), (bx + 24, by - 16), (bx + 42, by + 2),
-                        (bx + 38, by + 14), (bx - 34, by + 14), (bx - 38, by)], 2)
-        cv.outlined_poly(boot, BOOT, 5)
-        cv.path([(bx - 34, by + 12), (bx + 38, by + 12)], 6, INK)
-
-    # left arm: bent, fist on hip in proud pose, thumb up
-    cv.path(bez((RX - 92, 572), (RX - 158, 596), (RX - 168, 640), (RX - 128, 664), 16), 40, INK)
-    cv.path(bez((RX - 92, 572), (RX - 158, 596), (RX - 168, 640), (RX - 128, 664), 16), 30, TEAL)
-    cv.path(bez((RX - 128, 664), (RX - 108, 652), (RX - 96, 640), (RX - 88, 628), 12), 40, INK)
-    cv.path(bez((RX - 128, 664), (RX - 108, 652), (RX - 96, 640), (RX - 88, 628), 12), 30, TEAL)
-    cv.circle(RX - 130, 662, 20, TEAL_D)
-    cv.circle(RX - 130, 662, 8, GLOW)
-    cv.outlined_ellipse(RX - 88, 618, 24, 20, TEAL_L, 5)   # fist on hip
-    cv.capsule((RX - 96, 606), (RX - 104, 578), 15, TEAL_L)  # thumb up
-    cv.circle(RX - 104, 576, 8, FLOUR, 0.9)
-    blob(cv, RX - 84, 612, 12, FLOUR, 0.85, seed=51)
-
-    # right arm raised to the tray
-    sh, el, ha = (RX + 92, 566), (RX + 196, 492), (RX + 238, 384)
-    cv.path(bez(sh, (RX + 150, 540), (RX + 190, 512), el, 16), 40, INK)
-    cv.path(bez(sh, (RX + 150, 540), (RX + 190, 512), el, 16), 30, TEAL)
-    cv.path(bez(el, (RX + 222, 430), (RX + 234, 394), ha, 16), 40, INK)
-    cv.path(bez(el, (RX + 222, 430), (RX + 234, 394), ha, 16), 30, TEAL)
-    cv.circle(el[0], el[1], 21, TEAL_D)
-    cv.circle(el[0], el[1], 9, GLOW)
-    cv.outlined_ellipse(ha[0], ha[1], 27, 21, TEAL_L, 5)
-    for f in (-14, 0, 14):
-        cv.capsule((ha[0] + f, ha[1] - 8), (ha[0] + f * 1.25, ha[1] - 30), 13, TEAL_L)
-        cv.circle(ha[0] + f * 1.25, ha[1] - 30, 7, FLOUR, 0.9)
-
-    # body, chest puffed, with a glowing heart light and neckerchief
-    body = chaikin([(RX - 102, 552), (RX + 102, 552), (RX + 116, 636),
-                    (RX + 90, 702), (RX - 90, 702), (RX - 116, 636)], 3)
-    cv.outlined_poly(body, TEAL, 6)
-    cv.ellipse(RX - 64, 606, 32, 56, TEAL_L, 0.55)
-    cv.circle(RX, 600, 29, GLOW, 0.35)                     # heart light
-    heart(cv, RX, 602, 20, GLOW)
-    cv.outlined_poly([(RX - 44, 538), (RX + 44, 538), (RX, 582)], RED, 5)
-    cv.circle(RX, 542, 12, RED_D)
-
-    # apron: pocket with rolling pin, flour handprint
-    apron = chaikin([(RX - 68, 640), (RX + 68, 640), (RX + 80, 700),
-                     (RX + 58, 716), (RX - 58, 716), (RX - 94, 700)], 3)
-    cv.outlined_poly(apron, APRON, 5)
-    cv.path([(RX - 68, 644), (RX + 68, 644)], 7, APRON_SH)
-    cv.capsule((RX - 52, 642), (RX - 30, 584), 11, APRON)  # apron straps
-    cv.capsule((RX + 52, 642), (RX + 30, 584), 11, APRON)
-    cv.capsule((RX - 94, 652), (RX - 124, 630), 10, RED)
-    cv.capsule((RX + 94, 652), (RX + 124, 630), 10, RED)
-    cv.capsule((RX + 42, 678), (RX + 72, 636), 17, C("#d9a45f"))
-    cv.capsule((RX + 72, 636), (RX + 82, 620), 9, WOOD_D)
-    cv.outlined_rrect(RX + 16, 666, RX + 76, 712, 8, APRON, 4)
-    cv.path([(RX + 16, 678), (RX + 76, 678)], 4, APRON_SH)
-    hx, hy = RX - 40, 682
-    cv.ellipse(hx, hy, 17, 15, C('#e8d5a8'), 0.95)
-    for i, dx in enumerate((-15, -6, 4, 13)):
-        cv.capsule((hx + dx, hy - 8), (hx + dx * 1.3, hy - 26 - (i % 2) * 5), 8, C('#e8d5a8'), 0.95)
-    blob(cv, RX + 56, 650, 15, FLOUR, 0.8, seed=11)
-    blob(cv, RX - 86, 584, 14, FLOUR, 0.75, seed=12)
-
-    # ---- head ------------------------------------------------------------
-    HY = 446
-    cv.capsule((RX, 544), (RX, 518), 34, TEAL_D)
-    for side in (-1, 1):
-        cv.outlined_ellipse(RX + side * 114, HY + 6, 22, 30, TEAL_D, 5)
-        cv.circle(RX + side * 114, HY + 6, 9, GLOW)
-    cv.outlined_rrect(RX - 116, HY - 94, RX + 116, HY + 94, 60, TEAL, 6)
-    cv.ellipse(RX - 74, HY - 28, 29, 60, TEAL_L, 0.5)
-    cv.outlined_rrect(RX - 90, HY - 68, RX + 90, HY + 72, 47, FACE, 5)
-    # eyes gazing up-right at the loaf in adoration
-    for side in (-1, 1):
-        ex = RX + side * 41
-        cv.ellipse(ex, HY - 16, 21, 27, INK)
-        cv.circle(ex + 8, HY - 31, 8, FLOUR)
-        cv.circle(ex - 5, HY - 4, 4, FLOUR)
-        cv.path(bez((ex - 24, HY - 56), (ex - 8, HY - 70), (ex + 12, HY - 70),
-                    (ex + 25, HY - 54), 14), 8, INK)
-    cv.ellipse(RX - 66, HY + 27, 19, 13, CHEEK, 0.9)
-    cv.ellipse(RX + 66, HY + 27, 19, 13, CHEEK, 0.9)
-    blob(cv, RX + 72, HY + 19, 15, FLOUR, 0.9, seed=21)
-    blob(cv, RX - 82, HY - 50, 12, FLOUR, 0.85, seed=22)
-    mouth = bez((RX - 33, HY + 31), (RX - 25, HY + 66), (RX + 25, HY + 66),
-                (RX + 33, HY + 31), 20)
-    cv.poly(mouth + [(RX + 33, HY + 31)], INK)
-    cv.ellipse(RX, HY + 53, 17, 10, C("#e8836b"))
-    cv.path(bez((RX - 39, HY + 27), (RX - 14, HY + 39), (RX + 14, HY + 39),
-                (RX + 39, HY + 27), 16), 7, INK)
-
-    # chef hat, far too big, tip flopping down the left side
-    hat_top = chaikin([(RX - 94, HY - 76), (RX - 126, HY - 148), (RX - 94, HY - 206),
-                       (RX - 28, HY - 230), (RX + 46, HY - 226), (RX + 102, HY - 194),
-                       (RX + 114, HY - 138), (RX + 94, HY - 82)], 3)
-    cv.outlined_poly(hat_top, HAT, 6)
-    cv.path(bez((RX - 68, HY - 194), (RX - 56, HY - 148), (RX - 58, HY - 110),
-                (RX - 64, HY - 86), 16), 6, HAT_SH)
-    cv.path(bez((RX + 56, HY - 202), (RX + 68, HY - 154), (RX + 66, HY - 114),
-                (RX + 60, HY - 88), 16), 6, HAT_SH)
-    flop = chaikin([(RX - 62, HY - 212), (RX - 148, HY - 198), (RX - 168, HY - 130),
-                    (RX - 142, HY - 62), (RX - 104, HY - 74), (RX - 94, HY - 148)], 3)
-    cv.outlined_poly(flop, HAT, 6)
-    cv.path(bez((RX - 132, HY - 168), (RX - 142, HY - 122), (RX - 130, HY - 90),
-                (RX - 116, HY - 78), 14), 6, HAT_SH)
-    blob(cv, RX - 36, HY - 194, 20, FLOUR, 0.9, seed=31)
-    blob(cv, RX - 130, HY - 118, 14, FLOUR, 0.85, seed=32)
-    cv.outlined_rrect(RX - 100, HY - 102, RX + 100, HY - 60, 16, HAT, 6)
-    cv.path([(RX - 94, HY - 72), (RX + 94, HY - 72)], 5, HAT_SH)
-
-    # =====================================================================
-    # TRAY + LOPSIDED LOAF, held high at the right
-    # =====================================================================
-    TX, TY = 652, 366
-    cv.ellipse(TX, TY + 16, 226, 29, TRAY_D)
-    cv.outlined_ellipse(TX, TY, 232, 33, TRAY, 5)
-    cv.ellipse(TX, TY - 4, 190, 23, C("#b7c9d4"))
-    cv.ellipse(TX, TY + 22, 58, 10, TRAY_D)
-    cv.outlined_ellipse(TX - 12, TY + 26, 26, 19, TEAL_L, 5)  # hand under tray
-    for f in (-16, 0, 16):
-        cv.capsule((TX - 12 + f, TY + 18), (TX - 12 + f * 1.2, TY - 4), 13, TEAL_L)
-        cv.circle(TX - 12 + f * 1.2, TY - 5, 7, FLOUR, 0.9)
-
-    # the loaf: a gentle slope on the left rearing up into a peak on the right
-    loaf = chaikin([
-        (TX - 202, TY - 18), (TX - 210, TY - 64), (TX - 180, TY - 100),
-        (TX - 122, TY - 114), (TX - 64, TY - 124), (TX - 2, TY - 146),
-        (TX + 54, TY - 192), (TX + 104, TY - 240), (TX + 150, TY - 254),
-        (TX + 192, TY - 224), (TX + 208, TY - 166), (TX + 202, TY - 92),
-        (TX + 182, TY - 32), (TX + 114, TY - 12), (TX - 40, TY - 8),
-        (TX - 154, TY - 10)], 3)
-    cv.outlined_poly(loaf, BREAD_L, 6)
-    base = chaikin([(TX - 198, TY - 34), (TX - 56, TY - 22), (TX + 106, TY - 26),
-                    (TX + 186, TY - 44), (TX + 180, TY - 14), (TX + 106, TY - 4),
-                    (TX - 56, TY - 2), (TX - 162, TY - 4)], 2)
-    cv.poly(base, CRUST, 0.85)
-    cv.ellipse(TX + 164, TY - 144, 33, 80, CRUST, 0.5)
-    cv.ellipse(TX + 94, TY - 200, 72, 39, C("#f4c46a"), 0.8)
-    cv.ellipse(TX - 134, TY - 88, 43, 19, C("#f4c46a"), 0.7)
-    # diagonal scoring slashes opening pale along the slope
-    for (sx, sy, ln) in ((TX - 146, TY - 82, 44), (TX - 72, TY - 102, 50),
-                         (TX + 8, TY - 128, 54), (TX + 88, TY - 168, 50)):
-        cv.path(bez((sx - ln / 2, sy + 20), (sx - ln / 6, sy - 8),
-                    (sx + ln / 6, sy - 20), (sx + ln / 2, sy - 16), 16), 16, CRUMB)
-        cv.path(bez((sx - ln / 2, sy + 26), (sx, sy + 2), (sx + ln / 2, sy - 10),
-                    (sx + ln / 2, sy - 10), 16), 5, CRUST_D)
-    # flour dusting + toasted speckles
-    blob(cv, TX - 90, TY - 118, 29, FLOUR, 0.75, squash=0.45, seed=41)
-    blob(cv, TX + 44, TY - 162, 33, FLOUR, 0.7, squash=0.45, seed=42)
-    blob(cv, TX + 148, TY - 230, 23, FLOUR, 0.75, squash=0.5, seed=43)
-    for _ in range(24):
-        cv.circle(TX + rng.uniform(-186, 196), TY - rng.uniform(30, 204),
-                  rng.uniform(2, 4.5), CRUST_D, 0.35)
-    # crackled crust: short toasted fissures following the loaf's slope,
-    # plus sesame seeds and a glossy butter sheen along the ridge
-    for _ in range(46):
-        t = rng.random()
-        cx = TX - 180 + t * 360
-        cy = TY - 78 - t * 138 + rng.uniform(-26, 30)
-        ang = -0.38 + rng.uniform(-0.35, 0.35)
-        ln = rng.uniform(9, 22)
-        cv.capsule((cx - math.cos(ang) * ln / 2, cy - math.sin(ang) * ln / 2),
-                   (cx + math.cos(ang) * ln / 2, cy + math.sin(ang) * ln / 2),
-                   rng.uniform(2.2, 3.6), CRUST_D, rng.uniform(0.28, 0.5))
-    for _ in range(38):
-        t = rng.random()
-        cx = TX - 168 + t * 336
-        cy = TY - 88 - t * 128 + rng.uniform(-20, 24)
-        cv.ellipse(cx, cy, rng.uniform(4.5, 7), rng.uniform(2.4, 3.4),
-                   C("#f7e3b0"), 0.9)
-        cv.ellipse(cx - 1.5, cy - 1, 2.2, 1.2, FLOUR, 0.8)
-    sheen = bez((TX - 176, TY - 96), (TX - 60, TY - 132),
-                (TX + 66, TY - 196), (TX + 148, TY - 238), 30)
-    cv.path(sheen, 13, C("#ffd98a"), 0.45)
-    cv.path(sheen, 5, FLOUR, 0.35)
-
-    # victory flag planted in the peak, like a conquered mountain
-    fx, fy = TX + 140, TY - 240
-    cv.capsule((fx, fy + 18), (fx + 16, fy - 86), 7, WOOD_D)
-    flag = chaikin([(fx + 16, fy - 86), (fx + 92, fy - 72), (fx + 104, fy - 50),
-                    (fx + 24, fy - 38)], 2)
-    cv.outlined_poly(flag, RED, 4)
-    heart(cv, fx + 52, fy - 60, 13, CREAM)
-
-    # steam curls + hearts: layered translucent wisps (wide soft halo under
-    # a bright core) rising from three spots, dotted with aroma sparkles
-    for (sx, sy, s, phase) in ((TX - 176, TY - 140, 1.0, 0.0),
-                               (TX - 44, TY - 196, 1.2, 1.7),
-                               (TX + 84, TY - 228, 0.85, 3.4)):
-        pts = [(sx + math.sin(i / 24 * 5.2 + phase) * 17 * s
-                + i / 24 * 14 * s, sy - i / 24 * 96 * s)
-               for i in range(25)]
-        cv.path(pts, 21, FLOUR, 0.28)
-        cv.path(pts, 12, FLOUR, 0.5)
-        cv.path(pts, 6, FLOUR, 0.9)
-        for i in (6, 13, 20):
-            px, py = pts[i]
-            star(cv, px + 16 * s, py - 6, 7 * s, GLOW, 0.85)
-    heart(cv, TX - 216, TY - 238, 15, C("#e8836b"), 0.9)
-    heart(cv, 556, 96, 17, C("#e8836b"), 0.9)
-
-    # sparkles + floating flour motes
-    for (sx, sy, r) in ((TX - 252, TY - 176, 19), (TX + 256, TY - 120, 16),
-                        (196, 548, 15), (884, 520, 15), (TX + 226, TY - 268, 13)):
-        star(cv, sx, sy, r, GLOW)
-        star(cv, sx, sy, r * 0.45, CREAM)
-    for _ in range(60):
-        cv.circle(rng.uniform(60, 964), rng.uniform(60, 790),
-                  rng.uniform(1.6, 3.6), FLOUR, rng.uniform(0.35, 0.8))
-
-    # ---- speech bubble: TA-DA! (hand-lettered stroke glyphs) -------------
-    bx, by = 196, 150
-    tail = [(bx + 78, by + 34), (bx + 138, by + 104), (bx + 104, by + 18)]
-    cv.poly(tail, CREAM)
-    cv.path([tail[0], tail[1]], 5, INK)
-    cv.path([tail[1], tail[2]], 5, INK)
-    cv.outlined_ellipse(bx, by, 122, 60, CREAM, 6)
-    glyphs = {
-        "T": [[(0, 0), (1, 0)], [(0.5, 0), (0.5, 1)]],
-        "A": [[(0, 1), (0.5, 0), (1, 1)], [(0.24, 0.62), (0.76, 0.62)]],
-        "-": [[(0.1, 0.5), (0.9, 0.5)]],
-        "D": [[(0.1, 0), (0.1, 1)], [(0.1, 0), (0.55, 0), (0.95, 0.3),
-                                      (0.95, 0.7), (0.55, 1), (0.1, 1)]],
-    }
-    word = "TA-DA!"
-    gw, gh, gap = 28, 42, 7
-    total = len(word) * gw + (len(word) - 1) * gap
-    x = bx - total / 2
-    for ch in word:
-        if ch == "!":
-            cv.path([(x + gw / 2, by - gh / 2), (x + gw / 2, by + gh * 0.18)], 9, RED)
-            cv.circle(x + gw / 2, by + gh / 2 - 4, 6, RED)
-        else:
-            for stroke in glyphs[ch]:
-                pts = [(x + px * gw, by - gh / 2 + py * gh) for px, py in stroke]
-                cv.path(chaikin(pts, 1, closed=False) if len(pts) > 2 else pts, 8, INK)
-        x += gw + gap
-
-    # gentle vignette
-    for i in range(14):
-        inset = i * 9
-        cv.path([(inset, inset), (1024 - inset, inset), (1024 - inset, 1024 - inset),
-                 (inset, 1024 - inset)], 10, C("#7a4416"), 0.016, closed=True)
-    return cv
-
-
-# ---- output --------------------------------------------------------------
-def downsample(cv):
-    """2x2 box average -> 1024x1024 RGB bytes."""
-    src = cv.px
-    out = bytearray(W * H * 3)
-    stride = CW * 3
-    for y in range(H):
-        r0 = (2 * y) * stride
-        r1 = r0 + stride
-        o = y * W * 3
-        for x in range(W):
-            i = r0 + x * 6
-            j = r1 + x * 6
-            out[o]     = (src[i]     + src[i + 3] + src[j]     + src[j + 3]) >> 2
-            out[o + 1] = (src[i + 1] + src[i + 4] + src[j + 1] + src[j + 4]) >> 2
-            out[o + 2] = (src[i + 2] + src[i + 5] + src[j + 2] + src[j + 5]) >> 2
-            o += 3
-    return bytes(out)
-
-
-def write_png(path, rgb):
-    """Minimal truecolour PNG writer (filter 0 rows, zlib IDAT)."""
-    raw = bytearray()
-    row = W * 3
-    for y in range(H):
-        raw.append(0)
-        raw += rgb[y * row:(y + 1) * row]
-
+def write_png(path, rgb, size):
     def chunk(tag, data):
         c = struct.pack(">I", len(data)) + tag + data
         return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
 
+    raw = bytearray()
+    stride = size * 3
+    for y in range(size):
+        raw.append(0)  # filter: none
+        raw += rgb[y * stride:(y + 1) * stride]
     png = (b"\x89PNG\r\n\x1a\n"
-           + chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0))
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
            + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
            + chunk(b"IEND", b""))
     with open(path, "wb") as f:
@@ -599,14 +175,334 @@ def write_png(path, rgb):
     return len(png)
 
 
+# ---------------------------------------------------------------- palette
+
+CREAM = (255, 243, 219)
+CREAM_D = (250, 226, 188)
+WALL_LINE = (240, 210, 168)
+SKY = (183, 226, 245)
+SKY_D = (138, 198, 232)
+SUN = (255, 214, 92)
+WOOD = (176, 116, 66)
+WOOD_D = (140, 86, 46)
+WOOD_L = (205, 150, 94)
+INK = (74, 52, 44)
+METAL = (148, 196, 198)
+METAL_D = (96, 148, 154)
+METAL_L = (205, 235, 233)
+FACE = (255, 250, 238)
+BLUSH = (255, 158, 158)
+PINK = (240, 96, 120)
+PINK_D = (214, 66, 96)
+WHITE = (255, 255, 255)
+APRON = (255, 251, 242)
+APRON_SH = (238, 226, 205)
+BREAD = (232, 164, 76)
+BREAD_L = (248, 196, 110)
+BREAD_D = (196, 118, 44)
+CRUST = (168, 92, 34)
+SESAME = (255, 236, 190)
+LEAF = (96, 168, 92)
+LEAF_D = (66, 132, 66)
+POT = (198, 104, 70)
+GOLD = (255, 196, 64)
+STEAM = (255, 255, 255)
+SHADOW = (120, 78, 48)
+
+# 5x7 pixel font for the speech bubble (only the glyphs we need)
+FONT = {
+    "T": ["#####", "..#..", "..#..", "..#..", "..#..", "..#..", "..#.."],
+    "A": [".###.", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"],
+    "-": [".....", ".....", ".....", "#####", ".....", ".....", "....."],
+    "D": ["####.", "#...#", "#...#", "#...#", "#...#", "#...#", "####."],
+    "!": ["..#..", "..#..", "..#..", "..#..", "..#..", ".....", "..#.."],
+}
+
+
+def draw_text(cv, text, cx, cy, scale, color):
+    """Centred pixel-font text; scale = pixels per font cell."""
+    cw = 6 * scale
+    total = cw * len(text) - scale
+    x = cx - total / 2
+    y = cy - 3.5 * scale
+    for ch in text:
+        glyph = FONT[ch]
+        for row, line in enumerate(glyph):
+            for col, bit in enumerate(line):
+                if bit == "#":
+                    cv.rect(x + col * scale, y + row * scale,
+                            x + (col + 1) * scale - 1,
+                            y + (row + 1) * scale - 1, color)
+        x += cw
+
+
+# ---------------------------------------------------------------- scene
+
+def background(cv):
+    cv.vgradient(0, 0, SIZE, 900, CREAM, CREAM_D)
+    # subtle wall tile lines
+    for y in range(120, 900, 120):
+        cv.line(0, y, SIZE, y, 3, WALL_LINE, 0.55)
+    for x in range(128, SIZE, 128):
+        cv.line(x, 0, x, 900, 3, WALL_LINE, 0.35)
+
+    # window with morning light (upper left)
+    cv.rounded_rect(52, 58, 348, 392, 26, WOOD_D)
+    cv.rounded_rect(68, 74, 332, 376, 18, SKY)
+    cv.vgradient(68, 74, 332, 376, (214, 240, 250), SKY_D)
+    cv.circle(140, 150, 46, SUN)
+    cv.circle(140, 150, 62, SUN, 0.25)
+    # distant hills + a tiny house silhouette (kept inside the panes)
+    cv.polygon([(68, 376), (68, 330), (150, 296), (240, 330), (332, 306),
+                (332, 376)], (150, 205, 160))
+    cv.polygon([(68, 376), (68, 352), (180, 322), (332, 348), (332, 376)],
+               (120, 188, 138))
+    cv.rect(238, 300, 292, 344, (255, 240, 214))
+    cv.polygon([(230, 302), (265, 272), (300, 302)], PINK_D)
+    cv.rect(256, 316, 274, 344, WOOD_D)
+    # redraw frame edges so nothing spills outside the window
+    cv.rect(52, 58, 68, 392, WOOD_D)
+    cv.rect(332, 58, 348, 392, WOOD_D)
+    cv.rect(52, 58, 348, 74, WOOD_D)
+    cv.rect(52, 376, 348, 392, WOOD_D)
+    # window cross bars + sill
+    cv.rect(192, 74, 208, 376, WOOD_D)
+    cv.rect(68, 216, 332, 232, WOOD_D)
+    cv.rounded_rect(40, 386, 360, 412, 10, WOOD)
+    # light rays spilling in
+    cv.polygon([(90, 120), (330, 90), (640, 560), (330, 640)],
+               (255, 232, 160), 0.16)
+    cv.polygon([(90, 300), (330, 260), (560, 700), (300, 720)],
+               (255, 232, 160), 0.12)
+
+    # shelf with jars (right wall)
+    cv.rounded_rect(700, 392, 978, 414, 8, WOOD)
+    cv.rect(724, 414, 740, 448, WOOD_D)
+    cv.rect(930, 414, 946, 448, WOOD_D)
+    for jx, jc, jh in ((728, (244, 178, 92), 92), (806, (170, 214, 180), 72),
+                       (876, (246, 164, 164), 84)):
+        cv.rounded_rect(jx, 392 - jh, jx + 58, 392, 12, jc)
+        cv.rounded_rect(jx + 6, 392 - jh - 16, jx + 52, 392 - jh + 4, 6, WOOD_D)
+        cv.ellipse(jx + 20, 392 - jh + 26, 9, 20, WHITE, 0.45)
+
+    # hanging utensils (far right, clear of the robot)
+    cv.line(948, 470, 948, 540, 7, METAL_D)
+    cv.ellipse(948, 562, 20, 28, METAL)
+    cv.line(892, 470, 892, 528, 7, WOOD_D)
+    cv.rounded_rect(876, 528, 908, 584, 14, WOOD_L)
+
+    # wooden table
+    cv.vgradient(0, 884, SIZE, SIZE, WOOD_L, WOOD)
+    cv.rect(0, 884, SIZE, 902, WOOD_D)
+    for x in range(90, SIZE, 170):
+        cv.line(x, 906, x - 26, SIZE, 4, WOOD_D, 0.5)
+    cv.line(0, 958, SIZE, 958, 4, WOOD_D, 0.35)
+
+
+def book(cv, x0, y0, x1, y1, cover, tilt=0):
+    """A cookbook lying flat; tilt shifts the top edge sideways."""
+    cv.polygon([(x0 + tilt, y0), (x1 + tilt, y0), (x1, y1), (x0, y1)], cover)
+    cv.polygon([(x0 + tilt + 14, y0 + 10), (x1 + tilt - 8, y0 + 10),
+                (x1 - 8, y1 - 8), (x0 + 14, y1 - 8)], (255, 248, 228))
+    for i in range(3):
+        yy = y0 + 20 + i * 13
+        cv.line(x0 + tilt + 34, yy, x1 + tilt - 40, yy, 5,
+                (206, 188, 158), 0.9)
+    cv.polygon([(x0 + tilt, y0), (x0 + tilt + 22, y0),
+                (x0 + 22, y1), (x0, y1)], cover)
+    cv.heart((x0 + x1) / 2 + tilt / 2, (y0 + y1) / 2 + 2, 13, WHITE, 0.85)
+
+
+def props(cv):
+    # soft shadow under everything on the table
+    cv.ellipse(512, 902, 330, 34, SHADOW, 0.28)
+
+    # stack of cookbooks the robot stands on
+    book(cv, 318, 824, 712, 892, (196, 84, 84), tilt=-14)
+    book(cv, 348, 766, 688, 828, (84, 140, 168), tilt=16)
+    book(cv, 378, 712, 664, 770, (110, 172, 104), tilt=-10)
+    # bookmark ribbon spilling out
+    cv.polygon([(640, 770), (664, 770), (656, 852), (644, 834), (632, 852)],
+               PINK)
+
+    # flour sack (left)
+    cv.ellipse(168, 896, 104, 20, SHADOW, 0.25)
+    cv.rounded_rect(96, 764, 244, 896, 26, (244, 228, 196))
+    cv.rounded_rect(104, 738, 236, 786, 18, (232, 208, 168))
+    cv.line(104, 786, 236, 786, 6, (214, 190, 148))
+    cv.rounded_rect(118, 812, 224, 878, 10, WHITE)
+    cv.heart(171, 838, 17, BREAD_D)
+    cv.line(138, 862, 204, 862, 6, (206, 188, 158))
+    # spilled flour + scoop
+    cv.ellipse(282, 904, 56, 13, WHITE, 0.9)
+    cv.ellipse(258, 896, 26, 9, WHITE)
+    cv.line(268, 884, 306, 856, 9, WOOD_D)
+    cv.ellipse(312, 852, 20, 13, METAL)
+
+    # rolling pin (right of books)
+    cv.line(742, 884, 928, 884, 34, WOOD_L)
+    cv.line(706, 884, 742, 884, 16, WOOD_D)
+    cv.line(928, 884, 964, 884, 16, WOOD_D)
+
+    # herb pot (right)
+    cv.ellipse(866, 902, 78, 16, SHADOW, 0.25)
+    for ang, ln in ((-0.9, 74), (-0.45, 96), (0.0, 108), (0.45, 96), (0.9, 74)):
+        tipx = 866 + ln * math.sin(ang)
+        tipy = 812 - ln * math.cos(ang)
+        cv.line(866, 816, tipx, tipy, 7, LEAF_D)
+        cv.ellipse(tipx, tipy, 17, 26, LEAF)
+        cv.ellipse(tipx - 5, tipy - 8, 7, 12, (150, 214, 140))
+    cv.polygon([(806, 812), (926, 812), (908, 900), (824, 900)], POT)
+    cv.rounded_rect(798, 796, 934, 824, 9, (214, 124, 88))
+    cv.heart(866, 858, 15, (255, 226, 200))
+
+
+def robot(cv):
+    cx = 512
+    # legs + feet planted on the top cookbook (surface y=712)
+    for lx in (462, 562):
+        cv.rounded_rect(lx - 20, 648, lx + 20, 700, 16, METAL_D)
+        cv.ellipse(lx, 706, 42, 17, INK)
+        cv.ellipse(lx - 12, 700, 16, 7, (120, 96, 88))
+    # raised left arm (behind tray): shoulder -> elbow -> hand up high
+    cv.polyline([(428, 548), (336, 452), (352, 318)], 40, METAL)
+    cv.circle(336, 452, 27, METAL_D)
+    cv.circle(352, 312, 26, METAL_L)
+    # waving right arm
+    cv.polyline([(596, 548), (676, 600), (712, 512)], 40, METAL)
+    cv.circle(676, 600, 27, METAL_D)
+    cv.circle(716, 500, 28, METAL_L)
+    for fx, fy in ((700, 466), (728, 458), (752, 472)):
+        cv.line(716, 492, fx, fy, 13, METAL_L)
+
+    # body
+    cv.rounded_rect(408, 508, 616, 668, 56, METAL)
+    cv.rounded_rect(408, 508, 616, 668, 56, METAL_L, 0.0)
+    cv.ellipse(462, 560, 30, 62, WHITE, 0.28)
+    # apron with pocket + heart
+    cv.polygon([(452, 528), (572, 528), (596, 664), (428, 664)], APRON)
+    cv.polygon([(452, 528), (572, 528), (578, 576), (446, 576)], APRON_SH)
+    cv.line(452, 528, 428, 664, 6, APRON_SH)
+    cv.line(572, 528, 596, 664, 6, APRON_SH)
+    cv.rounded_rect(472, 606, 552, 652, 12, APRON_SH)
+    cv.heart(512, 626, 19, PINK)
+    # neckerchief
+    cv.polygon([(462, 508), (562, 508), (512, 566)], PINK)
+    cv.circle(512, 516, 15, PINK_D)
+
+    # ears / side dials
+    cv.circle(392, 438, 30, METAL_D)
+    cv.circle(392, 438, 16, GOLD)
+    cv.circle(632, 438, 30, METAL_D)
+    cv.circle(632, 438, 16, GOLD)
+
+    # head
+    cv.rounded_rect(394, 330, 630, 528, 84, METAL)
+    cv.ellipse(448, 392, 34, 56, WHITE, 0.30)
+    cv.rounded_rect(420, 356, 604, 504, 66, FACE)
+    # happy closed-arc eyes + sparkle dots
+    cv.arc(472, 428, 21, math.pi * 1.08, math.pi * 1.92, 11, INK)
+    cv.arc(552, 428, 21, math.pi * 1.08, math.pi * 1.92, 11, INK)
+    # open smile with tongue
+    cv.polygon([(482, 452), (542, 452), (536, 484), (512, 494), (488, 484)],
+               (146, 74, 66))
+    cv.ellipse(512, 484, 17, 9, (255, 150, 150))
+    cv.arc(512, 446, 32, math.pi * 0.12, math.pi * 0.88, 9, INK)
+    # blush
+    cv.ellipse(448, 466, 24, 14, BLUSH, 0.85)
+    cv.ellipse(576, 466, 24, 14, BLUSH, 0.85)
+    cv.line(438, 460, 452, 472, 5, PINK, 0.7)
+    cv.line(566, 460, 580, 472, 5, PINK, 0.7)
+
+    # antenna with heart tip (pokes beside the chef hat)
+    cv.line(606, 352, 648, 286, 9, METAL_D)
+    cv.heart(656, 268, 21, PINK)
+    cv.heart(650, 262, 8, (255, 190, 200))
+
+    # chef hat: band + puffy top, slightly tilted
+    cv.rounded_rect(428, 300, 596, 356, 20, WHITE)
+    cv.rect(428, 336, 596, 356, APRON_SH)
+    for hx, hy, hr in ((452, 292, 46), (512, 262, 58), (572, 292, 46),
+                       (482, 276, 48), (544, 276, 48)):
+        cv.circle(hx, hy, hr, WHITE)
+    cv.ellipse(486, 252, 26, 16, (255, 255, 255), 0.9)
+    cv.arc(512, 306, 66, math.pi * 1.15, math.pi * 1.85, 7, APRON_SH)
+
+
+def bread_and_tray(cv):
+    # tray held high in the left hand
+    cv.ellipse(352, 300, 158, 27, METAL_D)
+    cv.ellipse(352, 292, 158, 27, METAL_L)
+    cv.ellipse(352, 290, 128, 19, METAL)
+
+    # lopsided loaf: tall domed body + higher right peak, flat-ish base
+    cv.ellipse(338, 222, 124, 76, BREAD)
+    cv.ellipse(404, 196, 74, 62, BREAD)
+    cv.ellipse(272, 216, 60, 52, BREAD)
+    cv.ellipse(352, 284, 108, 13, BREAD_D, 0.65)
+    cv.ellipse(356, 204, 110, 58, BREAD_L)
+    cv.ellipse(404, 182, 56, 42, BREAD_L)
+    cv.ellipse(272, 208, 44, 36, BREAD_L)
+    # cracks
+    for pts in ([(268, 208), (300, 222), (330, 214)],
+                [(356, 188), (384, 204), (414, 196)],
+                [(300, 244), (336, 254), (368, 246)]):
+        cv.polyline(pts, 7, CRUST, 0.85)
+    # sesame seeds
+    for sx, sy in ((258, 226), (306, 200), (348, 228), (392, 176),
+                   (436, 206), (322, 252), (414, 238), (282, 250)):
+        cv.ellipse(sx, sy, 10, 6, SESAME)
+    # glossy highlight
+    cv.ellipse(318, 196, 52, 18, WHITE, 0.35)
+
+    # victory flag planted in the peak
+    cv.line(424, 180, 452, 82, 7, WOOD_D)
+    cv.heart(492, 102, 34, PINK)
+    cv.heart(480, 93, 12, (255, 190, 200))
+
+    # three steam curls (kept clear of the flag)
+    for sx, phase in ((238, 0.0), (316, 1.4), (556, 2.6)):
+        pts = []
+        for i in range(25):
+            t = i / 24
+            pts.append((sx + 22 * math.sin(phase + t * 4.2), 168 - t * 96))
+        cv.polyline(pts, 13, STEAM, 0.55)
+        cv.polyline(pts, 6, STEAM, 0.8)
+
+    # sparkles around the loaf
+    for sx, sy, sr in ((176, 196, 26), (548, 176, 22), (516, 268, 17),
+                       (196, 300, 16), (596, 120, 18)):
+        cv.star4(sx, sy, sr, GOLD)
+        cv.circle(sx, sy, 5, (255, 240, 190))
+
+
+def speech_bubble(cv):
+    cv.polygon([(742, 196), (700, 262), (800, 204)], WHITE)
+    cv.rounded_rect(664, 78, 988, 210, 42, WHITE)
+    draw_text(cv, "TA-DA!", 826, 146, 9, INK)
+    cv.heart(700, 112, 13, PINK)
+    cv.star4(956, 182, 14, GOLD)
+
+
 def main():
+    cv = Canvas(W, H)
+    background(cv)
+    props(cv)
+    robot(cv)
+    bread_and_tray(cv)
+    speech_bubble(cv)
+    # a few confetti dots in the air
+    for x, y, c in ((120, 520, PINK), (180, 620, GOLD), (880, 560, LEAF),
+                    (930, 660, PINK), (640, 180, GOLD), (90, 700, METAL_D)):
+        cv.circle(x, y, 9, c, 0.8)
+
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR")
     if not out_dir:
         out_dir = "/output" if os.path.isdir("/output") else "output"
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, "entry.png")
-    size = write_png(path, downsample(draw()))
-    print(f"wrote {path} ({W}x{H}, {size} bytes)")
+    n = write_png(path, cv.downsample(), SIZE)
+    print(f"wrote {path}: {SIZE}x{SIZE}, {n} bytes")
 
 
 if __name__ == "__main__":
