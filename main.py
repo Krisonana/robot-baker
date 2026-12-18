@@ -6,6 +6,17 @@ Pure-stdlib procedural illustration (no PIL / fonts / assets), so it runs in
 any Python 3.13 sandbox. Draws at 2x supersampling, box-downsamples to
 1024x1024 and writes a PNG to $MAKEFUN_OUTPUT_DIR/entry.png, else
 /output/entry.png when that directory exists, else ./output/entry.png.
+
+Scene, back to front:
+  tiled kitchen wall + arched alcove with a sun halo, bunting, a hanging
+  ladle; a wooden counter with a flour sack and an herb pot; three cookbooks
+  the tiny robot stands on; the robot itself (oversized floppy chef hat,
+  apron with a rolling pin and a flour handprint, one fist on its hip, the
+  other arm raised like a waiter); and the payoff -- a tray held high with a
+  mountainous lopsided loaf: crackled crust fissures, sesame seeds, a glossy
+  butter sheen, scoring slashes, flour dusting, a victory flag planted in
+  the peak, layered translucent steam wisps with aroma sparkles, and a
+  hand-lettered "TA-DA!" speech bubble.
 """
 import math
 import os
@@ -16,10 +27,11 @@ import zlib
 SS = 2                 # supersampling factor
 W = H = 1024
 CW, CH = W * SS, H * SS
-rng = random.Random(20261218)
+rng = random.Random(20261218)   # fixed seed: byte-identical output every run
 
 
 def C(hexs):
+    """'#rrggbb' -> (r, g, b) tuple."""
     return (int(hexs[1:3], 16), int(hexs[3:5], 16), int(hexs[5:7], 16))
 
 
@@ -61,11 +73,13 @@ GREEN_D  = C("#3f7a3c")
 GLOW     = C("#ffc94d")
 
 
+# ---- tiny software rasteriser (1024-space coords, SS supersampling) ------
 class Canvas:
     def __init__(self):
         self.px = bytearray(CW * CH * 3)
 
     def _span(self, y, x0, x1, col, alpha=1.0):
+        """Fill one horizontal run, optionally alpha-blended."""
         if y < 0 or y >= CH:
             return
         x0 = max(0, x0); x1 = min(CW - 1, x1)
@@ -104,6 +118,7 @@ class Canvas:
         self.ellipse(cx, cy, r, r, col, alpha)
 
     def poly(self, pts, col, alpha=1.0):
+        """Even-odd scanline polygon fill."""
         p = [(x * SS, y * SS) for x, y in pts]
         ys = [q[1] for q in p]
         y0, y1 = int(min(ys)), int(max(ys))
@@ -155,7 +170,9 @@ class Canvas:
         self.rrect(x0 + ow / 2, y0 + ow / 2, x1 - ow / 2, y1 - ow / 2, max(1, r - ow / 2), col)
 
 
+# ---- curve / shape helpers -----------------------------------------------
 def chaikin(pts, iters=3, closed=True):
+    """Corner-cutting smoothing; turns a few control points into a blob."""
     for _ in range(iters):
         out = []
         n = len(pts)
@@ -173,6 +190,7 @@ def chaikin(pts, iters=3, closed=True):
 
 
 def bez(p0, p1, p2, p3, n=28):
+    """Cubic Bezier sampled into n+1 points."""
     pts = []
     for i in range(n + 1):
         t = i / n; u = 1 - t
@@ -182,6 +200,7 @@ def bez(p0, p1, p2, p3, n=28):
 
 
 def blob(cv, cx, cy, r, col, alpha=1.0, squash=0.75, seed=1):
+    """Irregular soft blob -- flour dustings, spills, smudges."""
     r_ = random.Random(seed)
     pts = []
     for i in range(11):
@@ -202,6 +221,7 @@ def heart(cv, cx, cy, s, col, alpha=1.0):
 
 
 def star(cv, cx, cy, r, col, alpha=1.0):
+    """Four-point sparkle."""
     pts = []
     for i in range(8):
         a = i * math.pi / 4 - math.pi / 2
@@ -213,6 +233,8 @@ def star(cv, cx, cy, r, col, alpha=1.0):
 # ---- scene ---------------------------------------------------------------
 def draw():
     cv = Canvas()
+
+    # tiled kitchen wall
     cv.vgrad(WALL_TOP, WALL_BOT)
     for x in range(64, 1024, 128):
         cv.capsule((x, 0), (x, 820), 3, TILE, 0.5)
@@ -298,7 +320,7 @@ def draw():
         cv.outlined_poly(boot, BOOT, 5)
         cv.path([(bx - 34, by + 12), (bx + 38, by + 12)], 6, INK)
 
-    # left arm: bent, fist on hip in proud pose
+    # left arm: bent, fist on hip in proud pose, thumb up
     cv.path(bez((RX - 92, 572), (RX - 158, 596), (RX - 168, 640), (RX - 128, 664), 16), 40, INK)
     cv.path(bez((RX - 92, 572), (RX - 158, 596), (RX - 168, 640), (RX - 128, 664), 16), 30, TEAL)
     cv.path(bez((RX - 128, 664), (RX - 108, 652), (RX - 96, 640), (RX - 88, 628), 12), 40, INK)
@@ -323,14 +345,13 @@ def draw():
         cv.capsule((ha[0] + f, ha[1] - 8), (ha[0] + f * 1.25, ha[1] - 30), 13, TEAL_L)
         cv.circle(ha[0] + f * 1.25, ha[1] - 30, 7, FLOUR, 0.9)
 
-    # body, chest puffed
+    # body, chest puffed, with a glowing heart light and neckerchief
     body = chaikin([(RX - 102, 552), (RX + 102, 552), (RX + 116, 636),
                     (RX + 90, 702), (RX - 90, 702), (RX - 116, 636)], 3)
     cv.outlined_poly(body, TEAL, 6)
     cv.ellipse(RX - 64, 606, 32, 56, TEAL_L, 0.55)
     cv.circle(RX, 600, 29, GLOW, 0.35)                     # heart light
     heart(cv, RX, 602, 20, GLOW)
-    # neckerchief
     cv.outlined_poly([(RX - 44, 538), (RX + 44, 538), (RX, 582)], RED, 5)
     cv.circle(RX, 542, 12, RED_D)
 
@@ -414,6 +435,7 @@ def draw():
         cv.capsule((TX - 12 + f, TY + 18), (TX - 12 + f * 1.2, TY - 4), 13, TEAL_L)
         cv.circle(TX - 12 + f * 1.2, TY - 5, 7, FLOUR, 0.9)
 
+    # the loaf: a gentle slope on the left rearing up into a peak on the right
     loaf = chaikin([
         (TX - 202, TY - 18), (TX - 210, TY - 64), (TX - 180, TY - 100),
         (TX - 122, TY - 114), (TX - 64, TY - 124), (TX - 2, TY - 146),
@@ -436,12 +458,35 @@ def draw():
                     (sx + ln / 6, sy - 20), (sx + ln / 2, sy - 16), 16), 16, CRUMB)
         cv.path(bez((sx - ln / 2, sy + 26), (sx, sy + 2), (sx + ln / 2, sy - 10),
                     (sx + ln / 2, sy - 10), 16), 5, CRUST_D)
+    # flour dusting + toasted speckles
     blob(cv, TX - 90, TY - 118, 29, FLOUR, 0.75, squash=0.45, seed=41)
     blob(cv, TX + 44, TY - 162, 33, FLOUR, 0.7, squash=0.45, seed=42)
     blob(cv, TX + 148, TY - 230, 23, FLOUR, 0.75, squash=0.5, seed=43)
     for _ in range(24):
         cv.circle(TX + rng.uniform(-186, 196), TY - rng.uniform(30, 204),
                   rng.uniform(2, 4.5), CRUST_D, 0.35)
+    # crackled crust: short toasted fissures following the loaf's slope,
+    # plus sesame seeds and a glossy butter sheen along the ridge
+    for _ in range(46):
+        t = rng.random()
+        cx = TX - 180 + t * 360
+        cy = TY - 78 - t * 138 + rng.uniform(-26, 30)
+        ang = -0.38 + rng.uniform(-0.35, 0.35)
+        ln = rng.uniform(9, 22)
+        cv.capsule((cx - math.cos(ang) * ln / 2, cy - math.sin(ang) * ln / 2),
+                   (cx + math.cos(ang) * ln / 2, cy + math.sin(ang) * ln / 2),
+                   rng.uniform(2.2, 3.6), CRUST_D, rng.uniform(0.28, 0.5))
+    for _ in range(38):
+        t = rng.random()
+        cx = TX - 168 + t * 336
+        cy = TY - 88 - t * 128 + rng.uniform(-20, 24)
+        cv.ellipse(cx, cy, rng.uniform(4.5, 7), rng.uniform(2.4, 3.4),
+                   C("#f7e3b0"), 0.9)
+        cv.ellipse(cx - 1.5, cy - 1, 2.2, 1.2, FLOUR, 0.8)
+    sheen = bez((TX - 176, TY - 96), (TX - 60, TY - 132),
+                (TX + 66, TY - 196), (TX + 148, TY - 238), 30)
+    cv.path(sheen, 13, C("#ffd98a"), 0.45)
+    cv.path(sheen, 5, FLOUR, 0.35)
 
     # victory flag planted in the peak, like a conquered mountain
     fx, fy = TX + 140, TY - 240
@@ -451,14 +496,24 @@ def draw():
     cv.outlined_poly(flag, RED, 4)
     heart(cv, fx + 52, fy - 60, 13, CREAM)
 
-    # steam curls + hearts
-    for (sx, sy, s) in ((TX - 176, TY - 140, 1.0), (TX - 44, TY - 196, 1.2)):
-        pts = [(sx + math.sin(i / 24 * 5.2) * 17 * s, sy - i / 24 * 84 * s)
+    # steam curls + hearts: layered translucent wisps (wide soft halo under
+    # a bright core) rising from three spots, dotted with aroma sparkles
+    for (sx, sy, s, phase) in ((TX - 176, TY - 140, 1.0, 0.0),
+                               (TX - 44, TY - 196, 1.2, 1.7),
+                               (TX + 84, TY - 228, 0.85, 3.4)):
+        pts = [(sx + math.sin(i / 24 * 5.2 + phase) * 17 * s
+                + i / 24 * 14 * s, sy - i / 24 * 96 * s)
                for i in range(25)]
-        cv.path(pts, 9, FLOUR, 0.85)
+        cv.path(pts, 21, FLOUR, 0.28)
+        cv.path(pts, 12, FLOUR, 0.5)
+        cv.path(pts, 6, FLOUR, 0.9)
+        for i in (6, 13, 20):
+            px, py = pts[i]
+            star(cv, px + 16 * s, py - 6, 7 * s, GLOW, 0.85)
     heart(cv, TX - 216, TY - 238, 15, C("#e8836b"), 0.9)
     heart(cv, 556, 96, 17, C("#e8836b"), 0.9)
 
+    # sparkles + floating flour motes
     for (sx, sy, r) in ((TX - 252, TY - 176, 19), (TX + 256, TY - 120, 16),
                         (196, 548, 15), (884, 520, 15), (TX + 226, TY - 268, 13)):
         star(cv, sx, sy, r, GLOW)
@@ -467,7 +522,7 @@ def draw():
         cv.circle(rng.uniform(60, 964), rng.uniform(60, 790),
                   rng.uniform(1.6, 3.6), FLOUR, rng.uniform(0.35, 0.8))
 
-    # ---- speech bubble: TA-DA! -------------------------------------------
+    # ---- speech bubble: TA-DA! (hand-lettered stroke glyphs) -------------
     bx, by = 196, 150
     tail = [(bx + 78, by + 34), (bx + 138, by + 104), (bx + 104, by + 18)]
     cv.poly(tail, CREAM)
@@ -503,6 +558,7 @@ def draw():
     return cv
 
 
+# ---- output --------------------------------------------------------------
 def downsample(cv):
     """2x2 box average -> 1024x1024 RGB bytes."""
     src = cv.px
@@ -523,6 +579,7 @@ def downsample(cv):
 
 
 def write_png(path, rgb):
+    """Minimal truecolour PNG writer (filter 0 rows, zlib IDAT)."""
     raw = bytearray()
     row = W * 3
     for y in range(H):
